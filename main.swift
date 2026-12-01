@@ -394,6 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let tasksStore = TasksStore()
     let alarms = Alarms()
     let citrixWatcher = CitrixWatcher()
+    let taskAlerts = TaskAlerts()
     var item: NSStatusItem!
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -412,6 +413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dayTracker.start()
         alarms.start()
         citrixWatcher.start()
+        taskAlerts.start()
         setUpEditMenu()
     }
 
@@ -549,6 +551,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let failing = tasksStore.failingCount
         _ = add(failing > 0 ? "Scheduled Tasks (\(failing) failing) ⚠︎" : "Scheduled Tasks", nil).submenu = tasksMenu
+        menu.addItem(.separator())
+
+        let alertsMenu = NSMenu()
+        _ = add("Show a toast for every new task", #selector(toggleTaskAlerts), on: taskAlerts.cfg.enabled, to: alertsMenu)
+        for line in taskAlerts.statusLines() { _ = add(line, nil, to: alertsMenu) }
+        alertsMenu.addItem(.separator())
+        _ = add("Set requests feed token…", #selector(setRequestsFeedToken), to: alertsMenu)
+        _ = add("Send a test toast", #selector(testTaskAlert), to: alertsMenu)
+        if taskAlerts.pendingCount > 0 { _ = add("Acknowledge all (\(taskAlerts.pendingCount))", #selector(ackAllTaskAlerts), to: alertsMenu) }
+        _ = add("Open task feeds folder…", #selector(openTaskFeeds), to: alertsMenu)
+        let pc = taskAlerts.pendingCount
+        _ = add(pc > 0 ? "Task alerts (\(pc) waiting)" : "Task alerts", nil).submenu = alertsMenu
         menu.addItem(.separator())
 
         let alarmsMenu = NSMenu()
@@ -768,6 +782,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func approveCitrixFix() { citrixWatcher.approveAndCommit() }
     @objc func discardCitrixFix() { citrixWatcher.discardFix() }
     @objc func resetCitrixWatcher() { citrixWatcher.resetToIdle() }
+    @objc func toggleTaskAlerts() { taskAlerts.setEnabled(!taskAlerts.cfg.enabled) }
+    @objc func testTaskAlert() { taskAlerts.showTest() }
+    @objc func ackAllTaskAlerts() { taskAlerts.acknowledgeAll() }
+    @objc func openTaskFeeds() { NSWorkspace.shared.open(TaskAlerts.feedDir) }
+    @objc func setRequestsFeedToken() {
+        guard let feed = taskAlerts.cfg.feeds.first else { return }
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.placeholderString = FeedKeychain.load(feed.keychainService) != nil ? "Token is set — type a new one to replace it" : "Feed token"
+        let alert = NSAlert()
+        alert.messageText = "\(feed.name) feed token"
+        alert.informativeText = "Read-only token for \(feed.url). Stored in the macOS Keychain, never written to a file."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.accessoryView = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return }
+        FeedKeychain.save(feed.keychainService, field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        taskAlerts.tick()
+    }
     @objc func quit() { NSApp.terminate(nil) }
 }
 
