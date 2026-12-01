@@ -9,7 +9,7 @@ Sources:
 | Source | How it reaches X mode |
 |---|---|
 | requests.hackxpert.com | X mode polls `GET /api/feed` every 60 s with a Bearer token from the Keychain (service `com.thexssrat.xmode.requests-feed`). |
-| Rat Board + Rat Hunt artifacts | A Claude scheduled task (every 5 min) writes `~/Library/Application Support/XMode/task-feeds/artifacts.json`. |
+| Rat Board + Rat Hunt artifacts | A Claude scheduled task (hourly; Claude scheduled tasks run at most once an hour) writes `~/Library/Application Support/XMode/task-feeds/artifacts.json`. |
 | Anything else | Drop `{"source":"…","tasks":[{"id":"…","title":"…","detail":"…","url":"https://…"}]}` into `task-feeds/`. `once-*.json` files are removed after reading. |
 
 The first time a feed shows up, its existing tasks are recorded silently (no flood of old ones). After that each new id toasts once.
@@ -31,7 +31,7 @@ Test: menu → Task alerts → **Send a test toast**.
 
 ## Scheduled task for the artifacts (create it in the Claude app on each Mac)
 
-Schedule: every 5 minutes (`*/5 * * * *`). Title: `X mode artifact tasks`. Prompt:
+Schedule: every hour (`0 * * * *`), the shortest interval Claude scheduled tasks allow. Title: `X mode artifact tasks`. Prompt:
 
 ```
 Write the open tasks from my Rat Board and Rat Hunt artifacts into a file X mode reads. Read only: change nothing in the artifacts. No Discord posts.
