@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Rat Poster engine for X mode. Pure stdlib.
+
+All browser work (Podia coupons, posting, reading engagement, creating API keys)
+is done by Claude Code (`claude -p`) driving Wesley's Chrome through the
+Playwright MCP over CDP. This script only schedules, tracks and keeps the files
+the X mode window shows.
+
+Data dir: ~/Library/Application Support/XMode/poster/
+  queue.json    posts to come          posted.json  posted (one row per platform)
+  lessons.json  lesson suggestions     config.json  configuration
+  engine.log    log                    secrets-inbox.json  keys the bot made (X mode moves them to Keychain)
+
+Usage: engine.py tick | post <id> | track [--force] | lessons | keys | chrome
+"""
+import json, os, re, subprocess, sys, time, uuid, fcntl
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+DIR = Path.home() / "Library/Application Support/XMode/poster"
+DIR.mkdir(parents=True, exist_ok=True)
+LOG = DIR / "engine.log"
+CHECKPOINTS = [1, 4, 24, 72]  # hours after posting
+PLATFORM_CODE = {"x": "X", "linkedin": "LI", "facebook": "FB", "youtube": "YT"}
+
+DEFAULT_CONFIG = {
+    "claudePath": "claude",
+    "postModel": "opus",
+    "trackModel": "sonnet",
+    "chromePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "chromeProfileDir": str(Path.home() / "Library/Application Support/XMode/poster/chrome-profile"),
+    "cdpPort": 9222,
+    "mediaFolder": str(Path.home() / "Library/Application Support/XMode/poster/media"),
+    "podiaAdminURL": "https://app.podia.com",
+    "platformURLs": {
+        "x": "https://x.com/compose/post",
+        "linkedin": "https://www.linkedin.com/feed/",
+        "facebook": "https://www.facebook.com/TheXSSRat",
+        "youtube": "https://studio.youtube.com",
+    },
+    "profileURLs": {
+        "x": "https://x.com/theXSSrat",
+        "linkedin": "https://www.linkedin.com/in/wesley-thijs/",
+        "facebook": "https://www.facebook.com/TheXSSRat",
+        "youtube": "https://www.youtube.com/@TheXSSrat/posts",
+    },
+    "popularProducts": ["900", "906", "907", "910"],
+    "defaultPlatforms": ["x", "linkedin", "facebook", "youtube"],
+    "couponDiscountPercent": 10,
+    "couponValidDays": 14,
+    "maxBrowserActions": 80,
+    "secretNames": ["ANTHROPIC_API_KEY"],
+    "keyTargets": ["Meta (Facebook Page) access token", "LinkedIn developer app", "X API keys", "Podia API key"],
+}
+
+# ---------- files ----------
+
+def now():
+    return datetime.now(timezone.utc)
+
+def iso(d):
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def parse(s):
+    return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+def load(name, default):
+    p = DIR / name
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return default
+
+def save(name, value):
+    p = DIR / name
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2, ensure_ascii=False))
+    os.replace(tmp, p)
+
+def config():
+    c = dict(DEFAULT_CONFIG)
+    c.update(load("config.json", {}))
+    save("config.json", c)  # writes defaults the first time, keeps edits
+    return c
+
+def log(msg):
+    line = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  {msg}"
+    with LOG.open("a") as f:
+        f.write(line + "\n")
+    print(line)
+
+# ---------- claude runner ----------
+
+def mcp_config(c):
+    p = DIR / "mcp.json"
+    p.write_text(json.dumps({"mcpServers": {"playwright": {
+        "command": "npx",
+        "args": ["-y", "@playwright/mcp@latest", "--cdp-endpoint", f"http://127.0.0.1:{c['cdpPort']}"]}}}))
+    return str(p)
+
+def lessons_text():
+    acc = [l["text"] for l in load("lessons.json", []) if l.get("status") == "accepted"]
+    return "\n".join(f"- {t}" for t in acc) or "- (none yet)"
+
+def run_claude(prompt, model, c, timeout=1800):
+    """Runs one Claude Code job. The job must end with a line `RESULT_JSON: {...}`."""
+    cmd = [c["claudePath"], "-p", prompt, "--model", model,
+           "--mcp-config", mcp_config(c),
+           "--allowedTools", "mcp__playwright", "Skill", "Read", "Write", "Bash(curl:*)", "Bash(mkdir:*)",
+           "--output-format", "text"]
+    log(f"claude job start (model {model})")
+    t0 = time.time()
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=os.environ.copy())
+    except subprocess.TimeoutExpired:
+        log("claude job TIMEOUT")
+        return None
+    log(f"claude job done in {int(time.time()-t0)}s, exit {out.returncode}")
+    (DIR / "last-job.txt").write_text(out.stdout + "\n--- stderr ---\n" + out.stderr)
+    m = None
+    for line in reversed(out.stdout.splitlines()):
+        if line.strip().startswith("RESULT_JSON:"):
+            m = line.split("RESULT_JSON:", 1)[1].strip()
+            break
+    if not m:
+        log("job returned no RESULT_JSON (see last-job.txt)")
+        return None
+    try:
+        return json.loads(m)
+    except Exception as e:
+        log(f"bad RESULT_JSON: {e}")
+        return None
+
+VOICE = """Write with the /talk-like-a-rat skill if it is available to you. If it is not,
+write as Wesley (The XSS Rat, "Uncle Rat"): direct, warm, a bit cheeky, hacker-to-hacker,
+short sentences, no hype words, max 2 emojis. Feature Wesley as part of the pitch.
+Use ONLY facts you gathered or that are given. Never invent prices, discounts, spot
+counts, dates, results or testimonials.
+Platform rules: X long-form allowed (Premium). LinkedIn 600-1300 characters.
+YouTube Community under 500 characters. FACEBOOK: no links or URLs at all; say how to
+find it instead ("search 'The XSS Rat' on Podia", "link in my profile").
+Lessons Wesley accepted from earlier posts (follow them):
+{lessons}"""
+
+BROWSER_RULES = """You drive Wesley's own Chrome through the playwright MCP tools; he is logged in.
+Navigate with page snapshots, not screenshots; take ONE screenshot per post to check the
+preview before clicking Post. Wait 3-8 seconds between actions. Use at most {maxa} browser
+actions. If you see a captcha, a login form, an "unusual activity" warning, or an upload
+fails twice: stop on that platform, never retry, never type passwords, report it.
+Before posting, check the profile page ({profiles}) so you never post the same text twice.
+Never use platform APIs or paid scheduling tools."""
+
+def post_prompt(item, c):
+    platforms = item.get("platforms") or c["defaultPlatforms"]
+    day = datetime.now().strftime("%d%m")
+    gather = ""
+    codes = {}
+    if item["kind"] == "sales":
+        prod = item.get("product", "")
+        codes = {p: f"RAT{re.sub(r'[^A-Za-z0-9]', '', prod)[:8].upper()}-{PLATFORM_CODE[p]}-{day}" for p in platforms}
+        gather = f"""SALES POST for Podia product "{prod}".
+1. If "{prod}" is a bundle number (800, 801, 900, 906, 907, 910) run /bundle-restock {prod} first.
+2. In Podia ({c['podiaAdminURL']}) read the product: title, price, spots left, public URL.
+   Download its main image to {c['mediaFolder']}/{item['id']}.jpg (curl the image URL).
+   If the product does not exist yet, treat Wesley's instructions below as the product facts.
+3. Create one Podia coupon PER PLATFORM so sales can be traced: {json.dumps(codes)}.
+   Each: {c['couponDiscountPercent']}% off, only this product, valid {c['couponValidDays']} days.
+   Re-open the coupon list and confirm each code exists. A code you could not confirm is
+   left out of its post and reported.
+4. Each platform's post mentions ITS OWN code once."""
+    elif item["kind"] == "share":
+        gather = f"""SHARE POST promoting: {item.get('link','')}
+Open the link, read the title and main point, save its preview image (or a clean screenshot)
+to {c['mediaFolder']}/{item['id']}.png. If the link is a post on X or LinkedIn, quote/repost it
+with your text on that platform instead of a new post."""
+    else:
+        gather = "FREE POST. Use Wesley's text below as the source; keep his meaning, fit each platform."
+    imgs = item.get("images") or []
+    return f"""You are the Rat Social Poster for The XSS Rat.
+{gather}
+
+Wesley's instructions / text:
+\"\"\"{item.get('instructions','')}\"\"\"
+Images to attach (in order, if any): {json.dumps(imgs)}
+Platforms: {json.dumps(platforms)}  Composer/start URLs: {json.dumps({p: c['platformURLs'][p] for p in platforms})}
+
+WRITE: draft every platform's text first, in one go.
+{VOICE.format(lessons=lessons_text())}
+Self-check: every number in each post appears in the facts; the Facebook text has no http, www or domain names.
+
+POST: one platform at a time.
+{BROWSER_RULES.format(maxa=c['maxBrowserActions'], profiles=json.dumps(c['profileURLs']))}
+After posting, open the new post and copy its URL.
+
+End your answer with exactly one line:
+RESULT_JSON: {{"posts":[{{"platform":"x","posted":true,"url":"...","code":"...","text":"...","error":null}}],"product":{{"title":"...","price":"...","spotsLeft":null,"url":"..."}}}}"""
+
+# ---------- jobs ----------
+
+def lock():
+    f = open(DIR / ".lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another engine job is running; skipping")
+        sys.exit(0)
+    return f
+
+def do_post(item_id, c):
+    q = load("queue.json", [])
+    item = next((i for i in q if i["id"] == item_id), None)
+    if not item:
+        log(f"post {item_id}: not in queue"); return
+    item["status"] = "posting"; save("queue.json", q)
+    res = run_claude(post_prompt(item, c), c["postModel"], c)
+    q = load("queue.json", [])
+    item = next((i for i in q if i["id"] == item_id), item)
+    if not res:
+        item["status"] = "failed"; save("queue.json", q); return
+    posted = load("posted.json", [])
+    ok = 0
+    for p in res.get("posts", []):
+        if p.get("posted"):
+            ok += 1
+        posted.append({
+            "id": uuid.uuid4().hex[:10], "queueId": item["id"], "kind": item["kind"],
+            "title": item.get("title") or (res.get("product") or {}).get("title") or item.get("link") or "post",
+            "product": item.get("product"), "platform": p.get("platform"), "url": p.get("url"),
+            "code": p.get("code"), "text": p.get("text"), "posted": bool(p.get("posted")),
+            "error": p.get("error"), "postedAt": iso(now()), "checkpoints": {}})
+    save("posted.json", posted)
+    item["status"] = "posted" if ok else "failed"
+    save("queue.json", q)
+    log(f"post {item_id}: {ok} platform(s) posted")
+
+def track(c, force=False):
+    posted = load("posted.json", [])
+    due = []
+    for row in posted:
+        if not row.get("posted"):
+            continue
+        age = (now() - parse(row["postedAt"])).total_seconds() / 3600
+        for h in CHECKPOINTS:
+            if age >= h and (str(h) not in row["checkpoints"] or (force and h == max(x for x in CHECKPOINTS if age >= x))):
+                due.append((row, h)); break
+    if not due:
+        log("track: nothing due"); return
+    rows = [{"id": r["id"], "platform": r["platform"], "url": r["url"], "code": r.get("code"),
+             "product": r.get("product"), "checkpoint": f"{h}h"} for r, h in due]
+    prompt = f"""You track results of The XSS Rat's social posts. Read only, never post or edit anything.
+For each row below:
+- Open the post URL and read: views/impressions, likes, reposts/shares, replies/comments (null if hidden).
+- If it has a coupon code: in Podia ({c['podiaAdminURL']}) open the coupon list and read how many times
+  that code was used and the revenue it brought (null if not shown).
+{BROWSER_RULES.format(maxa=c['maxBrowserActions'], profiles='n/a')}
+Rows: {json.dumps(rows)}
+End with exactly one line:
+RESULT_JSON: {{"rows":[{{"id":"...","views":0,"likes":0,"reposts":0,"replies":0,"couponUses":0,"revenue":0.0}}]}}"""
+    res = run_claude(prompt, c["trackModel"], c)
+    if not res:
+        return
+    posted = load("posted.json", [])
+    by = {r["id"]: r for r in posted}
+    want = {r["id"]: h for r, h in due}
+    for g in res.get("rows", []):
+        r = by.get(g.get("id"))
+        if not r:
+            continue
+        cp = {k: g.get(k) for k in ("views", "likes", "reposts", "replies", "couponUses", "revenue")}
+        cp["at"] = iso(now())
+        r["checkpoints"][str(want.get(r["id"], 1))] = cp
+    save("posted.json", posted)
+    log(f"track: updated {len(res.get('rows', []))} row(s)")
+
+def lessons(c):
+    posted = [p for p in load("posted.json", []) if p.get("checkpoints")]
+    if len(posted) < 4:
+        log("lessons: need at least 4 tracked posts"); return
+    existing = load("lessons.json", [])
+    data = [{k: p.get(k) for k in ("kind", "title", "platform", "postedAt", "text", "checkpoints")} for p in posted[-60:]]
+    prompt = f"""Below are The XSS Rat's recent social posts with engagement and coupon sales at 1/4/24/72 hours.
+Find patterns that are backed by the numbers (hook type, platform, time of day, length, product,
+call to action). Ignore anything with fewer than 3 posts behind it. Do not repeat these existing lessons:
+{json.dumps([l['text'] for l in existing])}
+Data: {json.dumps(data, ensure_ascii=False)}
+End with exactly one line:
+RESULT_JSON: {{"lessons":[{{"text":"one actionable rule for future posts","evidence":"the numbers behind it"}}]}}"""
+    res = run_claude(prompt, c["trackModel"], c, timeout=600)
+    if not res:
+        return
+    for l in res.get("lessons", []):
+        existing.append({"id": uuid.uuid4().hex[:10], "text": l.get("text", ""), "evidence": l.get("evidence", ""),
+                         "status": "suggested", "created": iso(now())})
+    save("lessons.json", existing)
+    save("lessons-state.json", {"last": iso(now())})
+    log(f"lessons: {len(res.get('lessons', []))} new suggestion(s)")
+
+def keys(c):
+    prompt = f"""Wesley wants API keys/tokens for these services, created in his logged-in Chrome where the
+service allows it without paying, without accepting new legal terms on his behalf and without
+identity checks: {json.dumps(c['keyTargets'])}.
+For each: open its developer/settings page, and if a key or token can be created by clicking,
+create it with the name "X mode Rat Poster" and copy the value. If it needs payment, an app review,
+a terms acceptance, 2FA or anything you are unsure of, do NOT do it: report what Wesley must do.
+{BROWSER_RULES.format(maxa=c['maxBrowserActions'], profiles='n/a')}
+Do not print key values anywhere except in RESULT_JSON.
+End with exactly one line:
+RESULT_JSON: {{"created":{{"SECRET_NAME":"value"}},"todo":["what Wesley must do himself"]}}"""
+    res = run_claude(prompt, c["postModel"], c)
+    if not res:
+        return
+    created = res.get("created") or {}
+    if created:
+        p = DIR / "secrets-inbox.json"
+        p.write_text(json.dumps(created)); os.chmod(p, 0o600)
+    save("keys-todo.json", res.get("todo", []))
+    log(f"keys: {len(created)} created, {len(res.get('todo', []))} need you")
+
+def chrome(c):
+    Path(c["chromeProfileDir"]).mkdir(parents=True, exist_ok=True)
+    subprocess.Popen([c["chromePath"], f"--remote-debugging-port={c['cdpPort']}",
+                      f"--user-data-dir={c['chromeProfileDir']}", "--no-first-run"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log("started posting Chrome (log in to X, LinkedIn, Facebook, YouTube and Podia once in this window)")
+
+def tick(c):
+    q = load("queue.json", [])
+    for item in q:
+        if item.get("status") == "queued" and parse(item["when"]) <= now():
+            do_post(item["id"], c)
+    track(c)
+    st = load("lessons-state.json", {})
+    if not st.get("last") or now() - parse(st["last"]) > timedelta(days=1):
+        lessons(c)
+
+def main():
+    Path(DEFAULT_CONFIG["mediaFolder"]).mkdir(parents=True, exist_ok=True)
+    c = config()
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "tick"
+    if cmd == "chrome":
+        chrome(c); return
+    _l = lock()
+    if cmd == "tick": tick(c)
+    elif cmd == "post": do_post(sys.argv[2], c)
+    elif cmd == "track": track(c, force="--force" in sys.argv)
+    elif cmd == "lessons": lessons(c)
+    elif cmd == "keys": keys(c)
+    else: print(__doc__)
+
+if __name__ == "__main__":
+    main()
