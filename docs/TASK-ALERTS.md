@@ -9,7 +9,7 @@ Sources:
 | Source | How it reaches X mode |
 |---|---|
 | requests.hackxpert.com | X mode polls `GET /api/feed` every 60 s with a Bearer token from the Keychain (service `com.thexssrat.xmode.requests-feed`). |
-| Rat Board + the other two claude.ai artifacts | A Claude scheduled task (every 5 min) writes `~/Library/Application Support/XMode/task-feeds/artifacts.json`. |
+| Rat Board + Rat Hunt artifacts | A Claude scheduled task (every 5 min) writes `~/Library/Application Support/XMode/task-feeds/artifacts.json`. |
 | Anything else | Drop `{"source":"…","tasks":[{"id":"…","title":"…","detail":"…","url":"https://…"}]}` into `task-feeds/`. `once-*.json` files are removed after reading. |
 
 The first time a feed shows up, its existing tasks are recorded silently (no flood of old ones). After that each new id toasts once.
@@ -34,21 +34,22 @@ Test: menu → Task alerts → **Send a test toast**.
 Schedule: every 5 minutes (`*/5 * * * *`). Title: `X mode artifact tasks`. Prompt:
 
 ```
-Write the open tasks from three of my claude.ai artifacts into a file X mode reads. Read only; change nothing in the artifacts.
+Write the open tasks from my Rat Board and Rat Hunt artifacts into a file X mode reads. Read only: change nothing in the artifacts. No Discord posts.
 
-Artifacts:
-- Rat Board: https://claude.ai/artifact/2vfnzAyxy1KjEmkQ16VS2p
-- https://claude.ai/artifact/6oxWQQG8rSEjcfLHo8mMrQ
-- https://claude.ai/artifact/6rqhB6ATpWxtbLYk3LW3LD
+Use the ArtifactData tool (action "list", query.limit 1000, out_dir in your scratchpad so rows don't fill the context):
+- Rat Board https://claude.ai/artifact/2vfnzAyxy1KjEmkQ16VS2p, collections "tasks", "oneoff", "weekly", "workreq".
+  Open = done is not true. Title = text. Detail = "<owner> · P<prio> · <collection>".
+- Rat Hunt https://claude.ai/artifact/6rqhB6ATpWxtbLYk3LW3LD, collection "tasks".
+  Open = done is not true and hidden is not true. Title = title. Detail = "<urgency> · <source>".
 
-For each artifact, use the ArtifactData tool (list / query) on its task-like collections (on the Rat Board: tasks, oneoff,
-weekly, workreq; on the others: whatever collections hold tasks, requests or to-dos). A task is open when it is not
-marked done / decided / closed.
+With a short python3 script, write ~/Library/Application Support/XMode/task-feeds/artifacts.json (write .artifacts.tmp in the same folder, then os.replace) as
+{"source":"Artifacts","tasks":[{"id":"ratboard:<collection>:<doc id>" or "rathunt:tasks:<doc id>","title":"<max 120 chars, e-mail addresses replaced by [email]>","source":"Rat Board" or "Rat Hunt","detail":"…","url":"<that artifact's URL>"}]}
 
-Write ~/Library/Application Support/XMode/task-feeds/artifacts.json (write a temp file in the same folder, then mv it over) as:
-{"source":"Artifacts","tasks":[{"id":"<artifact short name>:<collection>:<doc id>","title":"<task text, max 120 chars>",
-"source":"<artifact name>","detail":"<owner / priority if present>","url":"<the artifact URL>"}]}
-
-Ids must be stable between runs. Leave out e-mail addresses, tokens and private notes. If an artifact cannot be read, keep
-its tasks from the previous file instead of dropping them. Do not post to Discord. Reply with one line: how many open tasks per artifact.
+If one artifact can't be read, keep its tasks from the existing file instead of dropping them. Delete your scratchpad copies afterwards. Reply with one line: open tasks per artifact.
 ```
+
+The Inbox at a glance artifact (6oxWQQG8rSEjcfLHo8mMrQ) is left out: it is a dashboard of mail snapshots with no task list. Its
+action-needed notices come from the requests app, which already feeds X mode.
+
+On the Pro the first snapshot was written by hand on 1 Dec 2026 (75 open tasks, recorded silently), so the scheduled task's
+first run toasts only tasks added since.
