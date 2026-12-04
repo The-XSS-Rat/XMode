@@ -169,6 +169,15 @@ final class TaskAlerts {
 
     // MARK: toasts
 
+    /// A task from inside X mode (the workspace tab watcher): toasts at once, shown even
+    /// when feed alerts are switched off, because its own switch decides.
+    func post(_ t: IncomingTask) {
+        guard !st.pending.contains(where: { $0.id == t.id }) else { return }
+        st.pending.append(t)
+        NSSound(named: NSSound.Name(cfg.sound))?.play()
+        save(); layout()
+    }
+
     func acknowledge(_ key: String) {
         st.pending.removeAll { $0.id == key }
         save(); layout()

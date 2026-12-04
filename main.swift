@@ -395,6 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let alarms = Alarms()
     let citrixWatcher = CitrixWatcher()
     let taskAlerts = TaskAlerts()
+    let tabWatch = TabWatch()
     var item: NSStatusItem!
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -414,6 +415,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alarms.start()
         citrixWatcher.start()
         taskAlerts.start()
+        tabWatch.onFinished = { [weak self] f in
+            let hm = DateFormatter(); hm.dateFormat = "HH:mm"
+            self?.taskAlerts.post(IncomingTask(id: "tabwatch:\(Int(f.at)):\(f.url)", title: "Finished: " + f.title,
+                                               source: "Workspace tab", detail: "Done at " + hm.string(from: Date(timeIntervalSince1970: f.at)),
+                                               url: f.url))
+        }
+        tabWatch.start()
         setUpEditMenu()
     }
 
@@ -563,6 +571,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = add("Open task feeds folder…", #selector(openTaskFeeds), to: alertsMenu)
         let pc = taskAlerts.pendingCount
         _ = add(pc > 0 ? "Task alerts (\(pc) waiting)" : "Task alerts", nil).submenu = alertsMenu
+
+        let twMenu = NSMenu()
+        _ = add("Toast when a workspace tab finishes", #selector(toggleTabWatch), on: tabWatch.cfg.enabled, to: twMenu)
+        _ = add(tabWatch.statusLine, nil, to: twMenu)
+        if !tabWatch.st.recent.isEmpty {
+            twMenu.addItem(.separator())
+            let hm = DateFormatter(); hm.dateFormat = "EEE HH:mm"
+            for f in tabWatch.st.recent {
+                let t = f.title.count > 60 ? String(f.title.prefix(60)) + "…" : f.title
+                let mi = add("✓ \(hm.string(from: Date(timeIntervalSince1970: f.at))) · \(t)", #selector(openFinishedTab(_:)), to: twMenu)
+                mi.representedObject = f.url
+            }
+        }
+        twMenu.addItem(.separator())
+        _ = add("Open settings…", #selector(openTabWatchConfig), to: twMenu)
+        _ = add("Workspace tab watcher", nil).submenu = twMenu
         menu.addItem(.separator())
 
         let alarmsMenu = NSMenu()
@@ -785,6 +809,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleTaskAlerts() { taskAlerts.setEnabled(!taskAlerts.cfg.enabled) }
     @objc func testTaskAlert() { taskAlerts.showTest() }
     @objc func ackAllTaskAlerts() { taskAlerts.acknowledgeAll() }
+    @objc func toggleTabWatch() { tabWatch.setEnabled(!tabWatch.cfg.enabled) }
+    @objc func openTabWatchConfig() { NSWorkspace.shared.open(Store.url("tabwatch.json")) }
+    @objc func openFinishedTab(_ sender: NSMenuItem) {
+        if let s = sender.representedObject as? String, let u = URL(string: s), u.scheme == "https" { NSWorkspace.shared.open(u) }
+    }
     @objc func openTaskFeeds() { NSWorkspace.shared.open(TaskAlerts.feedDir) }
     @objc func setRequestsFeedToken() {
         guard let feed = taskAlerts.cfg.feeds.first else { return }

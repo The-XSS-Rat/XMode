@@ -12,6 +12,18 @@ Sources:
 | Rat Board + Rat Hunt artifacts | A Claude scheduled task (hourly; Claude scheduled tasks run at most once an hour) writes `~/Library/Application Support/XMode/task-feeds/artifacts.json`. |
 | Anything else | Drop `{"source":"…","tasks":[{"id":"…","title":"…","detail":"…","url":"https://…"}]}` into `task-feeds/`. `once-*.json` files are removed after reading. |
 
+## Workspace tab watcher (Alignerr / taiga.ant.dev)
+
+Menu: **Workspace tab watcher**. A workspace tab shows a tree icon with a blue dot while a run is going and a green
+check when it is done. X mode reads a copy of Chrome's own icon store (`Favicons` in each Chrome profile) every 20 s.
+A page that had the blue dot and now has the green check gets one sticky toast ("Finished: <tab title>") and a line
+in the menu (last 8). No Automation permission and no JavaScript in the page are needed; nothing leaves the Mac.
+
+- Pages that were already finished when X mode first saw them do not toast.
+- Chrome writes the icon store a few seconds after the icon changes, so the toast can be a little late.
+- Incognito windows are not seen (Chrome stores no icons for them).
+- Settings: `~/Library/Application Support/XMode/tabwatch.json` (`enabled`, `checkSeconds`, `urlContains`).
+
 The first time a feed shows up, its existing tasks are recorded silently (no flood of old ones). After that each new id toasts once.
 
 ## Install on a Mac (Pro and Air)
