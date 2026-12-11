@@ -1,0 +1,15 @@
+# Dependabot version updates. Minor and patch bumps are grouped per ecosystem
+# so each week brings at most one PR per ecosystem plus separate majors.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Brussels"
+    open-pull-requests-limit: 5
+    groups:
+      github_actions-minor-patch:
+        update-types: ["minor", "patch"]
